@@ -1,3 +1,4 @@
+import {splitAtTopLevel} from './background-image-rect';
 import {getClipTemplate} from './clip-path';
 import type {InsetPaint} from './inset-paint';
 import {appendResourceDefs, createNativeMaskSvg} from './native-mask-svg';
@@ -27,16 +28,32 @@ const createInsetDrawable = ({
 
 const copyGeometry = (original: SVGElement, child: SVGElement) => {
 	const style = getComputedStyle(original);
+	// Styles outside the cloned clip (including sibling style elements)
+	// no longer match. Keep the transform in the original coordinate system.
+	for (const property of [
+		'transform',
+		'transform-origin',
+		'transform-box',
+		'translate',
+		'rotate',
+		'scale',
+	]) {
+		const value = style.getPropertyValue(property);
+		if (value) child.style.setProperty(property, value, 'important');
+	}
+
 	const geometry =
-		original instanceof SVGUseElement
-			? ['x', 'y']
-			: original instanceof SVGRectElement
-				? ['x', 'y', 'width', 'height', 'rx', 'ry']
-				: original instanceof SVGCircleElement
-					? ['cx', 'cy', 'r']
-					: original instanceof SVGEllipseElement
-						? ['cx', 'cy', 'rx', 'ry']
-						: [];
+		original instanceof SVGPathElement
+			? ['d']
+			: original instanceof SVGUseElement
+				? ['x', 'y']
+				: original instanceof SVGRectElement
+					? ['x', 'y', 'width', 'height', 'rx', 'ry']
+					: original instanceof SVGCircleElement
+						? ['cx', 'cy', 'r']
+						: original instanceof SVGEllipseElement
+							? ['cx', 'cy', 'rx', 'ry']
+							: [];
 	for (const property of geometry) {
 		child.style.setProperty(
 			property,
@@ -49,6 +66,7 @@ const copyGeometry = (original: SVGElement, child: SVGElement) => {
 // Keep the original resource viewport and let the native HTML clipping driver
 // interpret its geometry, visibility and reflected contours.
 export const createSvgClipMask = ({
+	zoom: cssZoom,
 	ownerDocument,
 	fill,
 	resource,
@@ -59,6 +77,7 @@ export const createSvgClipMask = ({
 	height,
 	scale,
 }: {
+	zoom: number | null;
 	ownerDocument: Document;
 	resource: SVGClipPathElement | string;
 	fill: InsetPaint | null;
@@ -70,14 +89,27 @@ export const createSvgClipMask = ({
 	scale: number;
 }) => {
 	if (typeof resource === 'string') {
+		const zoom = cssZoom ?? 1;
+		// The CSS clip retains its authored lengths. Convert measured bounds
+		// back to layout coordinates and apply zoom once on the mask viewport.
+		const toLayout = (rect: DOMRect) =>
+			zoom === 1
+				? rect
+				: new DOMRect(
+						rect.x / zoom,
+						rect.y / zoom,
+						rect.width / zoom,
+						rect.height / zoom,
+					);
+
 		return createInsetDrawable({
 			ownerDocument,
-			maskRect,
-			precomposeRect,
-			referenceRect,
+			maskRect: toLayout(maskRect),
+			precomposeRect: toLayout(precomposeRect),
+			referenceRect: toLayout(referenceRect),
 			width,
 			height,
-			scale,
+			scale: scale * zoom,
 			clipPath: resource,
 			fill,
 		});
@@ -112,10 +144,25 @@ export const createSvgClipMask = ({
 
 	const clip = resource.cloneNode(true) as SVGClipPathElement;
 	clip.id = 'remotion-svg-clip';
-	if (resource.clipPathUnits.animVal !== 2) {
-		clip.setAttribute(
+	copyGeometry(resource, clip);
+	const factor =
+		resource.clipPathUnits.animVal === 2 ? 1 : scale * (cssZoom ?? 1);
+	if (factor !== 1) {
+		// Scale user coordinates about the viewport origin. CSS applies transforms
+		// around the clip's own origin, with individual translation on the outside.
+		// Move that origin and translation with the scaled geometry.
+		const {transform, transformOrigin, translate} = getComputedStyle(resource);
+		const origin = splitAtTopLevel(transformOrigin, ' ');
+		const offset = translate === 'none' ? [] : splitAtTopLevel(translate, ' ');
+		const shift = [0, 1].map(
+			(axis) =>
+				`calc(${offset[axis] || '0px'} * ${factor} + ${origin[axis] || '0px'} * ${factor - 1})`,
+		);
+		clip.style.setProperty('translate', shift.join(' '), 'important');
+		clip.style.setProperty(
 			'transform',
-			`scale(${scale}) ${resource.getAttribute('transform') ?? ''}`,
+			`scale(${factor}) ${transform === 'none' ? '' : transform}`,
+			'important',
 		);
 	}
 

@@ -899,6 +899,7 @@ const suspendTransitions = (parent: HTMLElement | SVGElement) => {
 };
 
 export const calculateTransforms = ({
+	filterHandled,
 	textMeasurement,
 	element,
 	rootElement,
@@ -909,6 +910,7 @@ export const calculateTransforms = ({
 	rootElement: HTMLElement | SVGElement;
 	transformStyleCache: TransformStyleCache;
 	isolated: boolean;
+	filterHandled: boolean | null;
 	textMeasurement: TextMeasurement | null;
 }) => {
 	// Compute the cumulative transform by traversing parent nodes
@@ -997,7 +999,9 @@ export const calculateTransforms = ({
 				? parseMaskImage(maskImageValue, computedStyle, element)
 				: null;
 
-			svgClip = getSvgClipForPrecompositing(computedStyle.clipPath, parent);
+			svgClip = filterHandled
+				? null
+				: getSvgClipForPrecompositing(computedStyle.clipPath, parent, false);
 			blendMode = getBlendMode(computedStyle.mixBlendMode);
 			// In CSS, an element blends together with its descendants as one group,
 			// and its filter and opacity apply to that group as a whole.
@@ -1014,13 +1018,41 @@ export const calculateTransforms = ({
 				// Clip the children before filtering so the blur halo can extend
 				// beyond the overflow edge.
 				(computedStyle.filter.includes('blur(') &&
-					hasClippedOverflow(element, computedStyle)) ||
+					((element.currentCSSZoom ?? 1) !== 1 ||
+						hasClippedOverflow(element, computedStyle))) ||
 				needsCjkFilterGroup(element, computedStyle.filter);
 
-			filterForPrecompositing =
-				needsGroup && computedStyle.filter !== 'none'
+			filterForPrecompositing = filterHandled
+				? null
+				: needsGroup && computedStyle.filter !== 'none'
 					? computedStyle.filter
 					: filterRequiresPrecompositing(computedStyle.filter);
+
+			// A single URL shape normally clips the source during drawing. A
+			// precomposed SVG needs the shape on the filtered output instead.
+			if (
+				filterForPrecompositing &&
+				!svgClip &&
+				element instanceof SVGSVGElement &&
+				computedStyle.clipPath.startsWith('url(')
+			) {
+				svgClip = getSvgClipForPrecompositing(
+					computedStyle.clipPath,
+					element,
+					true,
+				);
+			}
+
+			// CSS clips the filtered result. Leave the source uncut so pixels
+			// outside the shape can still contribute to the blur.
+			if (
+				filterForPrecompositing &&
+				!svgClip &&
+				(element instanceof HTMLElement || element instanceof SVGSVGElement) &&
+				/^(inset|polygon|circle|ellipse|path)\(/.test(computedStyle.clipPath)
+			) {
+				svgClip = computedStyle.clipPath;
+			}
 
 			// An authored !important rule must also be neutralized while drawing the
 			// group, then restored with its original inline priority.
@@ -1028,7 +1060,20 @@ export const calculateTransforms = ({
 			if (maskImageValue)
 				overrides.push(['mask-image', 'none'], ['-webkit-mask-image', 'none']);
 			if (svgClip) {
-				overrides.push(['clip-path', 'none']);
+				// A basic shape can be inherited by a child, where its percentages
+				// resolve against a different box. Skip the parent's clip on the
+				// HTML source canvas without changing the CSS value seen by descendants.
+				// An SVG root is serialized as one image, so its own clip must
+				// be disabled in that image until the outer filter has run.
+				if (
+					!(
+						filterForPrecompositing &&
+						typeof svgClip === 'string' &&
+						element instanceof HTMLElement &&
+						element.childElementCount
+					)
+				)
+					overrides.push(['clip-path', 'none']);
 				// Removing the clip must not reopen a 3D context for the
 				// children while capturing this flattened group.
 				if (computedStyle.transformStyle === 'preserve-3d') {
@@ -1040,8 +1085,16 @@ export const calculateTransforms = ({
 				overrides.push(['mix-blend-mode', 'normal']);
 			}
 
-			// Keep the filter's containing block while removing its visual effect.
-			if (filterForPrecompositing) overrides.push(['filter', 'opacity(1)']);
+			// Keep the actual CSS filter on HTML groups so children can inherit it.
+			// The inner draw skips that filter. SVG and URL captures still need
+			// a neutral filter that preserves the containing block.
+			if (
+				filterForPrecompositing &&
+				(!(element instanceof HTMLElement) ||
+					!element.childElementCount ||
+					filterForPrecompositing.includes('url('))
+			)
+				overrides.push(['filter', 'opacity(1)']);
 			const {style} = parent;
 			// A zero duration or negative delay prevents new transitions, but
 			// doesn't displace a running transition with the same destination.

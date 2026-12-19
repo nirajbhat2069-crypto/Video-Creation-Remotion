@@ -1,7 +1,7 @@
 import {parseFilterOutsets} from './filter-outsets';
 import {transformDOMRect} from './transform-rect-with-matrix';
 
-const MAX_LAYER_SIZE = 4096;
+export const MAX_LAYER_SIZE = 4096;
 
 export const getPrecomposedLayerGeometry = ({
 	precomposeRect,
@@ -231,11 +231,13 @@ export const getPrecomposedLayerGeometry = ({
 
 // Only capture source pixels that can affect the parent canvas.
 export const getVisibleLayerGeometry = ({
+	element,
 	layer,
 	filter,
 	totalMatrix,
 	parentRect,
 }: {
+	element: Element;
 	layer: ReturnType<typeof getPrecomposedLayerGeometry>;
 	filter: string | null;
 	totalMatrix: DOMMatrix;
@@ -256,32 +258,93 @@ export const getVisibleLayerGeometry = ({
 	// Filter lengths are scaled in the source canvas before compositing.
 	// For a rightward shadow, the visible output needs samples to its left.
 	const outsets = filter ? parseFilterOutsets(filter) : null;
-	const left = Math.max(
+	// The SVG fallback insets its source image by the filter's own padding.
+	// Reserve that space in addition to the opposite edge's input halo.
+	const inset = !('filter' in OffscreenCanvasRenderingContext2D.prototype)
+		? outsets
+		: null;
+	let left = Math.max(
 		0,
 		Math.floor((visible.left - rect.left) * xPixelsPerUnit) -
 			padding -
-			Math.ceil((outsets?.right ?? 0) * scale),
+			(Math.ceil((outsets?.right ?? 0) * scale) +
+				Math.ceil((inset?.left ?? 0) * scale)),
 	);
-	const top = Math.max(
+	let top = Math.max(
 		0,
 		Math.floor((visible.top - rect.top) * yPixelsPerUnit) -
 			padding -
-			Math.ceil((outsets?.bottom ?? 0) * scale),
+			(Math.ceil((outsets?.bottom ?? 0) * scale) +
+				Math.ceil((inset?.top ?? 0) * scale)),
 	);
-	const right = Math.min(
+	let right = Math.min(
 		width,
 		Math.ceil((visible.right - rect.left) * xPixelsPerUnit) +
 			padding +
-			Math.ceil((outsets?.left ?? 0) * scale),
+			(Math.ceil((outsets?.left ?? 0) * scale) +
+				Math.ceil((inset?.right ?? 0) * scale)),
 	);
-	const bottom = Math.min(
+	let bottom = Math.min(
 		height,
 		Math.ceil((visible.bottom - rect.top) * yPixelsPerUnit) +
 			padding +
-			Math.ceil((outsets?.top ?? 0) * scale),
+			(Math.ceil((outsets?.top ?? 0) * scale) +
+				Math.ceil((inset?.bottom ?? 0) * scale)),
 	);
 	// A singular transform has no drawable area and its inverse contains NaNs.
 	if (!(right > left && bottom > top)) return null;
+
+	// Panel dependencies follow paint order, which can differ from DOM
+	// order. Measure once, then expand until no more panels intersect.
+	const panels = new Set<DOMRect>();
+	const children = element.getElementsByTagName('*');
+	for (let i = children.length - 1; i >= 0; i--) {
+		const child = children[i];
+		const backdrop = getComputedStyle(child).backdropFilter;
+		if (!backdrop || backdrop === 'none') continue;
+		if (Math.max(width, height) <= MAX_LAYER_SIZE) return layer;
+		panels.add(child.getBoundingClientRect());
+	}
+
+	let expanded = panels.size > 0;
+	while (expanded) {
+		expanded = false;
+		for (const panel of panels) {
+			const x0 = Math.max(
+				0,
+				Math.floor((panel.left - rect.left) * xPixelsPerUnit),
+			);
+			const y0 = Math.max(
+				0,
+				Math.floor((panel.top - rect.top) * yPixelsPerUnit),
+			);
+			const x1 = Math.min(
+				width,
+				Math.ceil((panel.right - rect.left) * xPixelsPerUnit),
+			);
+			const y1 = Math.min(
+				height,
+				Math.ceil((panel.bottom - rect.top) * yPixelsPerUnit),
+			);
+			if (x1 <= left || x0 >= right || y1 <= top || y0 >= bottom) continue;
+			panels.delete(panel);
+			if (x0 >= left && y0 >= top && x1 <= right && y1 <= bottom) continue;
+			const expandedLeft = Math.min(left, x0);
+			const expandedRight = Math.max(right, x1);
+			const expandedTop = Math.min(top, y0);
+			const expandedBottom = Math.max(bottom, y1);
+			if (
+				expandedRight - expandedLeft > Math.max(MAX_LAYER_SIZE, right - left) ||
+				expandedBottom - expandedTop > Math.max(MAX_LAYER_SIZE, bottom - top)
+			)
+				continue;
+			expanded = true;
+			left = expandedLeft;
+			right = expandedRight;
+			top = expandedTop;
+			bottom = expandedBottom;
+		}
+	}
 
 	const pixelWidth = right - left;
 	const pixelHeight = bottom - top;
