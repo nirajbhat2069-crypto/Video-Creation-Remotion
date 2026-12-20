@@ -5,6 +5,7 @@ import {createLayer} from '../take-screenshot';
 import {
 	calculateTransforms,
 	hasOwnFractionalScroll,
+	type ProjectedOrigin,
 	type TextMeasurement,
 	type TransformStyleCache,
 } from './calculate-transforms';
@@ -53,6 +54,7 @@ import {
 	isWebKit,
 	drawOpacityGroup,
 	isSingleBackgroundFill,
+	hasPlainBoxPaint,
 	isPlainBox,
 	wrapsSingleFill,
 	setOpacity,
@@ -187,17 +189,44 @@ const isProjectedSolid = (
 	return true;
 };
 
+// Without perspective or in-plane rotation, flattening a solid child drops
+// its depth but keeps a rectangle. Rasterize its edges once in device space.
+const projectsToRect = (m: DOMMatrix) =>
+	m.b === 0 &&
+	m.c === 0 &&
+	m.m14 === 0 &&
+	m.m24 === 0 &&
+	m.m44 === 1 &&
+	m.a !== 0 &&
+	m.d !== 0 &&
+	[m.a, m.d, m.e, m.f].every(Number.isFinite);
+
 // Depth partitioning and painting must use the same plane. Otherwise
 // the split can cut through the wrong card after snapping a layer origin.
 export const getProjectedFill = (
 	element: HTMLElement | SVGElement,
 	transforms: ReturnType<typeof calculateTransforms>,
+	origin: ProjectedOrigin | null,
 ) => {
 	if (!isProjectedSolid(element, transforms)) return null;
 	const {totalMatrix, opacity} = transforms;
 	const agent = element.ownerDocument.defaultView?.navigator.userAgent ?? '';
 	if (!/Chrome\/|Chromium\//.test(agent)) return null;
 	const in3DGroup = hasPreserve3dParent(element);
+	// Inside a flattened software layer an orthographic face remains a
+	// rectangle. Use its snapped bounds for both the split and the fill.
+	if (
+		origin &&
+		in3DGroup &&
+		hasHardImageEdges() &&
+		projectsToRect(totalMatrix) &&
+		(totalMatrix.m13 !== 0 || totalMatrix.m23 !== 0)
+	) {
+		const snapped = transforms.getProjectedFillGeometry(origin);
+		if (snapped.dimensions !== transforms.dimensions)
+			return {in3DGroup, ...snapped};
+	}
+
 	if (in3DGroup && !supportsProjectedGroups(agent)) return null;
 	// Accelerated Chromium applies solid face opacity before edge
 	// coverage, including when perspective makes the divisor vary by pixel.
@@ -216,7 +245,7 @@ export const getProjectedFill = (
 		if (totalMatrix.m44 === 1 && (!tilted || unchanged)) return null;
 	}
 
-	const geometry = transforms.getProjectedFillGeometry();
+	const geometry = transforms.getProjectedFillGeometry(origin);
 	if (opacity !== 1) {
 		// drawPerspectiveFill rejects a face crossing the camera plane. Use
 		// the texture pass's unsnapped geometry for depth splitting too.
@@ -228,6 +257,83 @@ export const getProjectedFill = (
 	}
 
 	return {in3DGroup, ...geometry};
+};
+
+// Aligned opacity layers can move the capture by the inverse of a CSS
+// translation. Keep that displacement separate from the layout offset so
+// the next snapped child still moves by the fractional part of the transform.
+const rebaseProjectedOrigin = (
+	root: Element,
+	layer: DOMRect,
+	origin: ProjectedOrigin,
+): ProjectedOrigin => {
+	const x = layer.x - Math.round(layer.x - origin.x);
+	const y = layer.y - Math.round(layer.y - origin.y);
+	return {
+		root,
+		includesTranslation: false,
+		x,
+		y,
+		pendingX: (origin.pendingX ?? 0) + (origin.x - x),
+		pendingY: (origin.pendingY ?? 0) + (origin.y - y),
+	};
+};
+
+// Chromium positions a tilted card at a snapped layout origin. The DOM
+// still measures its contents relative to the original fractional box.
+// Translate between the two spaces once, keeping CSS motion in the matrix.
+const getTexturePlacement = (
+	element: HTMLElement | SVGElement,
+	transforms: ReturnType<typeof calculateTransforms>,
+	origin: ProjectedOrigin | null,
+) => {
+	const {precompositing, dimensions, totalMatrix, computedStyle} = transforms;
+	if (
+		precompositing.needsMaskImage ||
+		precompositing.needsSvgClip ||
+		precompositing.needsFilterPrecompositing ||
+		(totalMatrix.m14 === 0 &&
+			totalMatrix.m24 === 0 &&
+			totalMatrix.m13 === 0 &&
+			totalMatrix.m23 === 0) ||
+		(!origin &&
+			Number.isInteger(dimensions.x) &&
+			Number.isInteger(dimensions.y) &&
+			computedStyle.translate === 'none') ||
+		!Number.isInteger(dimensions.width) ||
+		!Number.isInteger(dimensions.height) ||
+		!(element instanceof HTMLDivElement) ||
+		hasPreserve3dParent(element) ||
+		!/Chrome\/|Chromium\//.test(navigator.userAgent)
+	)
+		return null;
+	const projected = transforms.getProjectedFillGeometry(origin);
+	// Motion paths and fractional scrollers retain the original measurement.
+	if (projected.dimensions === dimensions) return null;
+	const left = Math.round(projected.dimensions.x);
+	const top = Math.round(projected.dimensions.y);
+	const dx = left - dimensions.x;
+	const dy = top - dimensions.y;
+	const matrix = projected.matrix.translate(
+		projected.dimensions.x - left,
+		projected.dimensions.y - top,
+	);
+	return {
+		matrix,
+		measure: matrix.translate(dx, dy),
+		origin: {
+			root: element,
+			includesTranslation: true,
+			pendingX: null,
+			pendingY: null,
+			x: -dx,
+			y: -dy,
+		},
+		toRaster: (rect: DOMRect) =>
+			new DOMRect(rect.x + dx, rect.y + dy, rect.width, rect.height),
+		toLayout: (rect: DOMRect) =>
+			new DOMRect(rect.x - dx, rect.y - dy, rect.width, rect.height),
+	};
 };
 
 export const processNode = async ({
@@ -287,8 +393,34 @@ export const processNode = async ({
 			(textMeasurement.layerTop ?? 0) + internalState.textAncestorY;
 	}
 
-	const {opacity, computedStyle, totalMatrix, dimensions, precompositing} =
-		transforms;
+	const {
+		opacity,
+		computedStyle,
+		totalMatrix: measuredMatrix,
+		dimensions,
+		precompositing,
+	} = transforms;
+	// Each tilted surface has an integer raster grid and a fractional layout
+	// cutout. Resolve child offsets against the grid of their owning surface.
+	const origin =
+		internalState.projectedOrigin?.root === rootElement
+			? internalState.projectedOrigin
+			: null;
+	const plane =
+		scale === 1 && precompositing.needs3DTransformViaWebGL && !preserve3d
+			? getTexturePlacement(element, transforms, origin)
+			: null;
+	// A solid face can snap to this grid without needing a texture.
+	const projectedParent = origin
+		? new DOMRect(
+				parentRect.x - origin.x,
+				parentRect.y - origin.y,
+				parentRect.width,
+				parentRect.height,
+			)
+		: parentRect;
+	const rasterParent = plane ? projectedParent : parentRect;
+	const totalMatrix = plane?.matrix ?? measuredMatrix;
 	const filterRoot =
 		'filter' in CanvasRenderingContext2D.prototype
 			? null
@@ -327,6 +459,32 @@ export const processNode = async ({
 	const hidden = internalState.visibility.has(element)
 		? internalState.visibility.get(element) !== 'visible'
 		: isHiddenInComposition(element, rootElement, computedStyle);
+	const target = internalState.flatProjection;
+	if (
+		target &&
+		target.root === rootElement &&
+		element.parentElement === rootElement &&
+		!hidden &&
+		opacity === 1 &&
+		!preserve3d &&
+		scale === 1 &&
+		isProjectedSolid(element, transforms) &&
+		projectsToRect(totalMatrix) &&
+		(plane ||
+			(!origin &&
+				Number.isInteger(dimensions.x) &&
+				Number.isInteger(dimensions.y)))
+	) {
+		target.solid = {
+			rect: transformDOMRect({
+				rect: plane?.toRaster(dimensions) ?? dimensions,
+				matrix: totalMatrix,
+			}),
+			color: computedStyle.backgroundColor,
+		};
+		return {type: 'skip-children'};
+	}
+
 	// feFlood can generate opaque pixels from a fully transparent layer.
 	// Only WebKit suppresses that output when the entire group is hidden.
 	const hiddenFilterSource =
@@ -469,19 +627,19 @@ export const processNode = async ({
 			const tentativePrecomposeRect =
 				projectedFace?.dimensions ??
 				getPrecomposeRectFor3DTransform({
+					projected: plane !== null,
 					filterRoot,
 					onlyRoot: preserve3d,
 					element,
-					parentRect,
-					matrix: totalMatrix,
+					parentRect: rasterParent,
+					matrix: plane?.measure ?? totalMatrix,
 				});
 			if (tentativePrecomposeRect) {
-				precomposeRect = roundToExpandRect(
-					getWiderRectAndExpand({
-						firstRect: precomposeRect,
-						secondRect: tentativePrecomposeRect,
-					}),
-				);
+				precomposeRect = getWiderRectAndExpand({
+					firstRect: precomposeRect,
+					secondRect:
+						plane?.toRaster(tentativePrecomposeRect) ?? tentativePrecomposeRect,
+				});
 			} else if (!precompositing.needsFilterPrecompositing) {
 				// Only independently projected children can return to the viewport.
 				return preserve3d
@@ -530,7 +688,7 @@ export const processNode = async ({
 			rect: projectedFace?.dimensions ?? precomposeRect,
 			matrix: projectedFace?.matrix ?? totalMatrix,
 		});
-		if (!doRectsIntersect(visibleRect, parentRect)) {
+		if (!doRectsIntersect(visibleRect, rasterParent)) {
 			return totalMatrix.is2D
 				? {type: 'skip-children'}
 				: {type: 'continue', cleanupAfterChildren: null};
@@ -719,8 +877,34 @@ export const processNode = async ({
 		const fill =
 			generated ??
 			(!hidden && ((!needsGroup && context.filter === 'none') || opacity < 1)
-				? getProjectedFill(element, transforms)
+				? getProjectedFill(element, transforms, origin)
 				: null);
+		if (
+			fill &&
+			!generated &&
+			origin &&
+			fill.in3DGroup &&
+			hasHardImageEdges() &&
+			projectsToRect(fill.matrix)
+		) {
+			const face = transformDOMRect({
+				rect: fill.dimensions,
+				matrix: fill.matrix,
+			});
+			context.save();
+			context.resetTransform();
+			context.fillStyle = computedStyle.backgroundColor;
+			context.globalAlpha *= opacity;
+			context.fillRect(
+				(face.x - projectedParent.x) * scale,
+				(face.y - projectedParent.y) * scale,
+				face.width * scale,
+				face.height * scale,
+			);
+			context.restore();
+			return {type: 'skip-children'};
+		}
+
 		if (
 			fill &&
 			(await drawPerspectiveFill({
@@ -731,7 +915,10 @@ export const processNode = async ({
 				context,
 				dimensions: fill.dimensions,
 				matrix: fill.matrix,
-				parentRect,
+				parentRect:
+					generated || fill.dimensions === dimensions
+						? rasterParent
+						: projectedParent,
 				scale,
 				color: generated?.color ?? computedStyle.backgroundColor,
 			}))
@@ -786,7 +973,10 @@ export const processNode = async ({
 			pixelHeight: layerPixelHeight,
 		} = layer;
 
-		const inheritedY = transforms.getTextAncestorY();
+		// Snap glyph baselines relative to the same raster origin as the plane.
+		const inheritedY =
+			transforms.getTextAncestorY() +
+			(plane ? plane.origin.y - (origin?.y ?? 0) : 0);
 		const outer = transforms.getOuterTranslation();
 		// The layer walk stops at this element, so preserve exclusions from
 		// scrollers and transforms outside it just as for a text mask.
@@ -820,25 +1010,89 @@ export const processNode = async ({
 			!('filter' in OffscreenCanvasRenderingContext2D.prototype)
 				? filter
 				: null;
+		// Only a lone child can be moved past the parent's background without
+		// changing paint order. Group effects must still see the complete texture.
+		const flatProjection: typeof internalState.flatProjection =
+			is3DPrecomposition &&
+			!preserve3d &&
+			!needsGroup &&
+			!filter &&
+			computedStyle.filter === 'none' &&
+			!precompositing.needsMaskImage &&
+			!fullLayer.projectedRect &&
+			scale === 1 &&
+			layerScale === 1 &&
+			opacity === 1 &&
+			(plane ||
+				(!origin &&
+					Number.isInteger(dimensions.x) &&
+					Number.isInteger(dimensions.y) &&
+					computedStyle.translate === 'none' &&
+					!hasPreserve3dParent(element))) &&
+			child &&
+			element.childNodes.length === 1 &&
+			projectsToRect(totalMatrix) &&
+			computedStyle.overflow === 'visible' &&
+			computedStyle.transformStyle === 'flat' &&
+			hasPlainBoxPaint(element, computedStyle) &&
+			!hasGeneratedBoxes(element) &&
+			context.filter === 'none' &&
+			context.globalAlpha === 1 &&
+			context.globalCompositeOperation === 'source-over' &&
+			/Chrome\/|Chromium\//.test(navigator.userAgent) &&
+			!hasHardImageEdges()
+				? {root: element, solid: null}
+				: null;
+		// Even when the cutout is integral, software rasterization needs the
+		// same face path on both sides of an animated layout pixel boundary.
+		const softwareOrigin: ProjectedOrigin | null =
+			!plane &&
+			!origin &&
+			is3DPrecomposition &&
+			!preserve3d &&
+			scale === 1 &&
+			layerScale === 1 &&
+			child &&
+			projectsToRect(totalMatrix) &&
+			Number.isInteger(dimensions.x) &&
+			Number.isInteger(dimensions.y) &&
+			!hasPreserve3dParent(element) &&
+			/Chrome\/|Chromium\//.test(navigator.userAgent) &&
+			hasHardImageEdges()
+				? {
+						root: element,
+						includesTranslation: true,
+						x: 0,
+						y: 0,
+						pendingX: null,
+						pendingY: null,
+					}
+				: null;
 		const tempContext = await createLayer({
 			cssFilterSurface: cssFilter !== null,
 			transparent: true,
-			cutout: layerRect,
+			cutout: plane?.toLayout(layerRect) ?? layerRect,
 			element,
 			logLevel,
 			internalState:
 				filterRoot !== internalState.filterRoot ||
+				softwareOrigin ||
+				flatProjection ||
+				internalState.flatProjection ||
 				generatedOpacity ||
 				generatedHostMatrix ||
 				!internalState.layoutTranslation.scrollRoot ||
 				outer.x ||
 				outer.y ||
+				plane ||
+				origin ||
 				inheritedY ||
 				(disableTextSnap && !internalState.disableTextSnap)
 					? {
 							...internalState,
 							filterRoot,
 							disableTextSnap,
+							flatProjection,
 							generatedHostMatrix,
 							generatedOpacity,
 							layoutTranslation: {
@@ -847,6 +1101,14 @@ export const processNode = async ({
 								x: internalState.layoutTranslation.x + outer.x,
 								y: internalState.layoutTranslation.y + outer.y,
 							},
+							// Intermediate layers keep the parent grid when their
+							// capture is aligned with the enclosing raster.
+							projectedOrigin:
+								plane?.origin ??
+								softwareOrigin ??
+								(origin
+									? rebaseProjectedOrigin(element, layerRect, origin)
+									: null),
 							textAncestorY: internalState.textAncestorY + inheritedY,
 						}
 					: internalState,
@@ -876,7 +1138,7 @@ export const processNode = async ({
 				scale,
 				rect: getNarrowerRect({
 					firstRect: visibleRect,
-					secondRect: parentRect,
+					secondRect: rasterParent,
 				}),
 			}),
 		);
@@ -1031,8 +1293,8 @@ export const processNode = async ({
 		const parentOffsetScale = is3DPrecomposition ? scale : 1;
 
 		const drawPrecomposedCanvas = () => {
-			const left = destinationRect.left - parentRect.x * parentOffsetScale;
-			const top = destinationRect.top - parentRect.y * parentOffsetScale;
+			const left = destinationRect.left - rasterParent.x * parentOffsetScale;
+			const top = destinationRect.top - rasterParent.y * parentOffsetScale;
 			// Projected groups are already in device pixels. Match Chromium's
 			// group rounding once, after projecting the overlapping children.
 			if (
@@ -1140,6 +1402,29 @@ export const processNode = async ({
 			}
 		} else {
 			drawPrecomposedCanvas();
+		}
+
+		if (flatProjection?.solid) {
+			const {rect: face, color} = flatProjection.solid;
+			const box = transformDOMRect({rect: face, matrix: totalMatrix});
+			const x = box.x - rasterParent.x;
+			const y = box.y - rasterParent.y;
+			if (
+				!(await internalState.projectedFill.draw(context, [
+					{
+						color,
+						opacity: 1,
+						sampleThinStrip: false,
+						dimensions: new DOMRect(0, 0, box.width, box.height),
+						matrix: new DOMMatrix().translate(x, y),
+					},
+				]))
+			) {
+				context.save();
+				context.fillStyle = color;
+				context.fillRect(x, y, box.width, box.height);
+				context.restore();
+			}
 		}
 
 		finishOpacity();

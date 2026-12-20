@@ -601,17 +601,27 @@ const getIndividualTranslation = (
 	return {dx: dx * zoom, dy: dy * zoom};
 };
 
+export type ProjectedOrigin = {
+	root: Element;
+	includesTranslation: boolean;
+	pendingX: number | null;
+	pendingY: number | null;
+	x: number;
+	y: number;
+};
+
 const composeTransforms = (
 	transforms: Transform[],
 	snapLayers: boolean,
 	text: TextMeasurement | null,
+	origin: ProjectedOrigin | null,
 ) => {
 	const matrix = new DOMMatrix();
 	let left = 0;
 	let top = 0;
 	let textParent: DOMRect | null = null;
-	let pendingX = 0;
-	let pendingY = 0;
+	let pendingX = origin?.pendingX ?? 0;
+	let pendingY = origin?.pendingY ?? 0;
 	for (let i = transforms.length - 1; i >= 0; i--) {
 		const transform = transforms[i];
 		const bounds = transform.boundingClientRect!;
@@ -654,8 +664,13 @@ const composeTransforms = (
 			);
 			// Individual translations are already in the measured bounds. Carry
 			// them through translation-only wrappers until the next snapped layer.
-			pendingX += dx;
-			pendingY += dy;
+			// A tilted plane already includes its translation in the cutout.
+			// An intermediate opacity layer only inherits the raster grid.
+			if (!origin?.includesTranslation || transform.element !== origin.root) {
+				pendingX += dx;
+				pendingY += dy;
+			}
+
 			const translation = text ? getTranslation(operations) : null;
 			if (translation) {
 				matrix.translateSelf(translation.e, translation.f);
@@ -664,8 +679,12 @@ const composeTransforms = (
 
 			if (text) textParent = bounds;
 			const snap = text ? snapTextOffset : Math.round;
-			left += snap(bounds.left - (parent?.left ?? 0) - pendingX) + pendingX;
-			top += snap(bounds.top - (parent?.top ?? 0) - pendingY) + pendingY;
+			left +=
+				snap(bounds.left - (parent?.left ?? origin?.x ?? 0) - pendingX) +
+				pendingX;
+			top +=
+				snap(bounds.top - (parent?.top ?? origin?.y ?? 0) - pendingY) +
+				pendingY;
 			pendingX = 0;
 			pendingY = 0;
 		} else {
@@ -1408,6 +1427,7 @@ export const calculateTransforms = ({
 		transforms,
 		Boolean(textLayers),
 		textLayers,
+		null,
 	);
 
 	if (!elementComputedStyle) {
@@ -1517,35 +1537,43 @@ export const calculateTransforms = ({
 				disableTextSnap: null,
 				onlyBackgroundClipText: null,
 			};
-			composeTransforms(ancestors, true, measurement);
+			composeTransforms(ancestors, true, measurement, null);
 			return measurement.layerTop ?? 0;
 		},
 		// Wrapped text is painted as block content without a measurement span.
 		// Resolve its layer origin only when the SVG text path is actually used.
 		getTextMatrix: () =>
 			hasCssTransform && canSnapText(null)
-				? composeTransforms(transforms, true, {
-						layerTop: null,
-						upscaled: null,
-						disableTextSnap: null,
-						onlyBackgroundClipText: null,
-					}).matrix
+				? composeTransforms(
+						transforms,
+						true,
+						{
+							layerTop: null,
+							upscaled: null,
+							disableTextSnap: null,
+							onlyBackgroundClipText: null,
+						},
+						null,
+					).matrix
 				: null,
-		getProjectedFillGeometry: () =>
+		getProjectedFillGeometry: (origin: ProjectedOrigin | null) =>
 			// Preserve fractional motion on the card and its ancestors.
 			!hasMotionPath &&
-			transforms.some(({boundingClientRect, translate, unresolved, insets}) => {
-				if (unresolved || translate || insets) return true;
-				const {x, y, width, height} = boundingClientRect!;
-				return (
-					!Number.isInteger(x) ||
-					!Number.isInteger(y) ||
-					!Number.isInteger(width) ||
-					!Number.isInteger(height)
-				);
-			}) &&
+			(origin ||
+				transforms.some(
+					({boundingClientRect, translate, unresolved, insets}) => {
+						if (unresolved || translate || insets) return true;
+						const {x, y, width, height} = boundingClientRect!;
+						return (
+							!Number.isInteger(x) ||
+							!Number.isInteger(y) ||
+							!Number.isInteger(width) ||
+							!Number.isInteger(height)
+						);
+					},
+				)) &&
 			!hasFractionalScroll(element, rootElement)
-				? composeTransforms(transforms, true, null)
+				? composeTransforms(transforms, true, null, origin)
 				: {matrix: totalMatrix, dimensions},
 		totalMatrix,
 		hasCssTransform,

@@ -2,7 +2,10 @@ import {
 	calculateTransforms,
 	getIndividualTranslateZ,
 } from './drawing/calculate-transforms';
-import {getWiderRectAndExpand} from './drawing/clamp-rect-to-parent-bounds';
+import {
+	getWiderRect,
+	getWiderRectAndExpand,
+} from './drawing/clamp-rect-to-parent-bounds';
 import {
 	getBoxShadowBlurMargin,
 	parseBoxShadow,
@@ -14,12 +17,14 @@ import {
 	getSvgFilterZoom,
 } from './drawing/filter-coordinates';
 import {parseFilterOutsets} from './drawing/filter-outsets';
+import {hasGeneratedBoxes} from './drawing/generated-boxes';
 import {MAX_SCALE_FACTOR} from './drawing/get-pretransform-rect';
 import {
 	canApplyCssTransforms,
 	hasAnyTransformCssValue,
 } from './drawing/has-transform';
 import {makeDOMMatrix} from './drawing/make-dom-matrix';
+import {isPlainBox} from './drawing/opacity';
 import {clipsSubtree, parseOverflowClipMargin} from './drawing/overflow-clip';
 import {getSvgFilterGeometry} from './drawing/svg-filter-geometry';
 import {cjk} from './drawing/text/cjk';
@@ -255,7 +260,7 @@ export const getBiggestBoundingClientRect = (
 		includePaintOutsets,
 		filterRoot: inheritedFilterRoot,
 	}: {
-		scope: 'root' | 'subtree';
+		scope: 'root' | 'subtree' | 'projected-subtree';
 		includePaintOutsets: boolean;
 		filterRoot: Element | null;
 	},
@@ -323,7 +328,22 @@ export const getBiggestBoundingClientRect = (
 				: 0;
 		let outline = {left: extent, right: extent, top: extent, bottom: extent};
 		const currentElement = treeWalker.currentNode as Element;
-		let rect = boxless ? null : currentElement.getBoundingClientRect();
+		const transparentWrapper =
+			scope === 'projected-subtree' &&
+			currentElement !== element &&
+			currentElement instanceof HTMLDivElement &&
+			currentElement.childNodes.length === 1 &&
+			currentElement.firstElementChild &&
+			computedStyle.opacity !== '1' &&
+			computedStyle.filter === 'none' &&
+			computedStyle.backgroundColor === 'rgba(0, 0, 0, 0)' &&
+			computedStyle.overflow === 'visible' &&
+			isPlainBox(currentElement, computedStyle) &&
+			!hasGeneratedBoxes(currentElement);
+		let rect =
+			boxless || transparentWrapper
+				? null
+				: currentElement.getBoundingClientRect();
 		// Bound source pixels before expanding for the filter. A single-axis
 		// clip still allows descendants to extend in the other direction.
 		const clipped =
@@ -372,8 +392,11 @@ export const getBiggestBoundingClientRect = (
 								textRect.height + 2 * pad.y,
 							)
 						: textRect;
+					// A projected layer rounds the union after moving it to the raster grid.
 					rect = rect
-						? getWiderRectAndExpand({firstRect: rect, secondRect: ink})
+						? scope === 'projected-subtree'
+							? getWiderRect({firstRect: rect, secondRect: ink})
+							: getWiderRectAndExpand({firstRect: rect, secondRect: ink})
 						: ink;
 				}
 			}

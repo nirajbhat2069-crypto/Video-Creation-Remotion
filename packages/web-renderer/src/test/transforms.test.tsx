@@ -11,10 +11,12 @@ import {
 } from '../drawing/has-hard-image-edges';
 import {renderFramesOnWeb, renderStillOnWeb} from '../render-still-on-web';
 import {createPaintOrderTraversal} from '../walk-tree';
+import {expectNativePixels} from './expect-native-pixels';
 import {accumulatedTransforms} from './fixtures/accumulated-transforms';
 import {complexNestedSvg} from './fixtures/complex-nested-svg';
 import '../symbol-dispose';
 import {flexPositionedScaled} from './fixtures/flex-positioned-scaled';
+import {fractionalCard, flattenedSolid} from './fixtures/fractional-card';
 import {inside3dTransform} from './fixtures/inside-3d-transform';
 import {multiLevelTransformOrigins} from './fixtures/multi-level-transform-origins';
 import {nestedTranslateScale} from './fixtures/nested-translate-scale';
@@ -39,7 +41,11 @@ import {orthographic} from './fixtures/transforms/orthographic';
 import {withMargin} from './fixtures/transforms/with-margin';
 import {withNegativeMargin} from './fixtures/transforms/with-negative-margin';
 import {unwrapped} from './fixtures/unwrapped';
-import {captureNativeReference, compareNativePixels} from './native-reference';
+import {
+	captureNativeReference,
+	compareNativePixels,
+	countNativePixels,
+} from './native-reference';
 import {testImage} from './utils';
 
 test('should be able to deal with a simple transform directly on the element', async () => {
@@ -704,7 +710,7 @@ test('a motion path on display contents leaves fractional projected geometry unc
 			transformStyleCache: new WeakMap(),
 			isolated: false,
 		});
-		const {dimensions, matrix} = plan.getProjectedFillGeometry();
+		const {dimensions, matrix} = plan.getProjectedFillGeometry(null);
 		return [dimensions.toJSON(), matrix.toJSON()];
 	};
 
@@ -737,7 +743,7 @@ test('fractional scroll displacement is retained in projected bounds', (t) => {
 		transformStyleCache: new WeakMap(),
 		isolated: false,
 	});
-	expect(plan.getProjectedFillGeometry().dimensions.top).toBe(119.5);
+	expect(plan.getProjectedFillGeometry(null).dimensions.top).toBe(119.5);
 });
 
 test('intersecting solid cards split at the painted axis', (t) => {
@@ -766,6 +772,7 @@ test('intersecting solid cards split at the painted axis', (t) => {
 	t.onTestFinished(() => root.remove());
 	const getSplits = () => {
 		const traversal = createPaintOrderTraversal({
+			projectedOrigin: null,
 			interleavedGroups: new WeakSet(),
 			visibility: Object.assign(new WeakMap<Element, string>(), {
 				backgrounds: new WeakMap(),
@@ -1584,4 +1591,101 @@ test('measures the active offset-path when restoring a variable offset shorthand
 	expect(transition.currentTime).toBe(500);
 	transition.currentTime = 1500;
 	expect(getComputedStyle(el).offsetPath).toBe('none');
+});
+
+test.for([
+	'perspective',
+	'orthographic',
+	'translated',
+	'nested',
+	'nested-perspective',
+	'nested-span',
+	'nested-crossing',
+	'nested-translucent',
+	'nested-opacity',
+] as const)(
+	'aligns a fractional %s card with its layout origin',
+	async (mode, t) => {
+		if (t.task.file.projectName !== 'chromium') return t.skip();
+		const frames = await renderFramesOnWeb({
+			composition: fractionalCard(mode),
+			frames: [0, 1, 2, 3],
+			inputProps: {},
+			allowHtmlInCanvas: false,
+			licenseKey: 'free-license',
+		});
+		const [reference, near, half, moved] = await Promise.all(
+			frames.map((frame) => frame.blob({format: 'png'})),
+		);
+		// Chrome paints these three layout offsets on the same plane. Once the
+		// origin crosses the next pixel the card must actually move.
+		for (const actual of [near, half]) {
+			expect(
+				(await compareNativePixels(reference, actual)).mismatchedPixels,
+			).toBe(0);
+		}
+
+		expect(
+			(await countNativePixels(reference, moved)).mismatchedPixels,
+		).toBeGreaterThan(0);
+	},
+);
+
+test.for([
+	['nested-translate', 'nested-transform'],
+	['nested-edge-translate', 'nested-edge-transform'],
+	['nested-opacity-transform', 'nested-opacity-child'],
+	['nested-opacity-parent', 'nested-opacity-child'],
+] as const)('applies translation once to %s', async ([mode, equivalent], t) => {
+	if (t.task.file.projectName !== 'chromium') return t.skip();
+	const render = async (kind: Parameters<typeof fractionalCard>[0]) =>
+		(
+			await renderStillOnWeb({
+				composition: fractionalCard(kind),
+				frame: 1,
+				inputProps: {},
+				allowHtmlInCanvas: false,
+				licenseKey: 'free-license',
+			})
+		).blob({format: 'png'});
+	const translated = await render(mode);
+	const control = await render(equivalent);
+	expect(
+		(await compareNativePixels(control, translated)).mismatchedPixels,
+	).toBe(0);
+});
+
+test('samples flattened solid edges once across the parent raster grid', async (t) => {
+	if (t.task.file.projectName !== 'chromium' || hasHardImageEdges())
+		return t.skip();
+	await expectNativePixels({
+		columns: 4,
+		cases: [true, false].flatMap((vertical) =>
+			[4, 40].flatMap((size) =>
+				[0, 0.375].map((offset) => ({
+					frame: 0,
+					composition: flattenedSolid(vertical, size, offset, 'white'),
+				})),
+			),
+		),
+	});
+});
+
+test('keeps a flattened face inside its parent brightness filter', async (t) => {
+	if (t.task.file.projectName !== 'chromium' || hasHardImageEdges())
+		return t.skip();
+	const render = async (paint: 'black' | 'filtered') =>
+		(
+			await renderStillOnWeb({
+				composition: flattenedSolid(true, 40, 0.375, paint),
+				frame: 0,
+				inputProps: {},
+				allowHtmlInCanvas: false,
+				licenseKey: 'free-license',
+			})
+		).blob({format: 'png'});
+	expect(
+		(await compareNativePixels(await render('black'), await render('filtered')))
+			.mismatchedPixels,
+	).toBe(0);
 });
