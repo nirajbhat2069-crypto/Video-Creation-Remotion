@@ -1,5 +1,6 @@
 import type {LogLevel} from 'remotion';
 import type {InternalState} from '../internal-state';
+import {scalePixelLengths} from './background-image-rect';
 import {parseBorderRadius, setBorderRadius} from './border-radius';
 import {getNarrowerRect} from './clamp-rect-to-parent-bounds';
 import {getInsetRect, parseClipPath, setClipPath} from './clip-path';
@@ -107,7 +108,9 @@ export const drawElement = async ({
 			element.ownerDocument.defaultView?.navigator.userAgent ?? '',
 		);
 	const colorFilter = chromiumBackdrop && isBackdropColorFilter(backdropFilter);
-	const radius = parseFloat(computedStyle.borderRadius) * scale;
+	const zoom = element.currentCSSZoom ?? 1;
+	const paintScale = zoom * scale;
+	const radius = parseFloat(computedStyle.borderRadius) * paintScale;
 	if (
 		!hidden &&
 		(colorFilter ||
@@ -117,7 +120,8 @@ export const drawElement = async ({
 		computedStyle.opacity === '1' &&
 		computedStyle.clipPath === 'none' &&
 		(computedStyle.borderRadius === '0px' ||
-			(chromiumBackdrop && canRoundBackdrop(computedStyle, radius, scale))) &&
+			(chromiumBackdrop &&
+				canRoundBackdrop(computedStyle, radius, paintScale))) &&
 		computedStyle.filter === 'none' &&
 		computedStyle.mixBlendMode === 'normal' &&
 		totalMatrix.is2D &&
@@ -159,18 +163,15 @@ export const drawElement = async ({
 			tint: computedStyle.backgroundColor,
 			shadow:
 				radius > 0 && computedStyle.boxShadow !== 'none'
-					? computedStyle.boxShadow.replace(
-							/(-?[\d.]+)px/g,
-							(_, size) => Number(size) * scale + 'px',
-						)
+					? scalePixelLengths(computedStyle.boxShadow, paintScale)
 					: null,
 			border:
 				radius > 0 && computedStyle.borderWidth !== '0px'
-					? `${parseFloat(computedStyle.borderWidth) * scale}px solid ${computedStyle.borderColor}`
+					? `${parseFloat(computedStyle.borderWidth) * paintScale}px solid ${computedStyle.borderColor}`
 					: null,
 			context,
 			ownerDocument: element.ownerDocument,
-			filter: computedStyle.backdropFilter,
+			filter: scalePixelLengths(computedStyle.backdropFilter, zoom),
 			left: (rect.x + totalMatrix.e) * scale,
 			top: (rect.y + totalMatrix.f) * scale,
 			width: rect.width * scale,
@@ -186,8 +187,10 @@ export const drawElement = async ({
 	const backgroundClip = backgroundImage.startsWith('linear-gradient(')
 		? computedStyle.backgroundClip.split(',')[0].trim()
 		: computedStyle.backgroundClip;
+	// The measured box includes CSS zoom. Scale lengths but leave percentage
+	// bases relative to that box, including inside calculated radii.
 	const borderRadius = parseBorderRadius({
-		borderRadius: computedStyle.borderRadius,
+		borderRadius: scalePixelLengths(computedStyle.borderRadius, zoom),
 		width: rect.width,
 		height: rect.height,
 	});
@@ -208,6 +211,7 @@ export const drawElement = async ({
 		{type: 'circle'}
 	> | null = null;
 	if (
+		internalState.promotedClip !== element &&
 		!decorated &&
 		(computedStyle.clipPath.startsWith('inset(') ||
 			computedStyle.clipPath.startsWith('circle(')) &&
@@ -263,20 +267,32 @@ export const drawElement = async ({
 
 	const finishClipPath = setClipPath({
 		ctx: context,
-		clipPath: fillRect || circle ? 'none' : computedStyle.clipPath,
+		clipPath:
+			fillRect || circle || internalState.promotedClip === element
+				? 'none'
+				: computedStyle.clipPath,
 		element,
 		rect,
 	});
 
+	// Skip filters retained for inheritance. Keep the existing identity
+	// surface on leaves to preserve fractional gradient edge rounding.
 	const finishFilter = setFilter({
 		ctx: context,
-		filter: computedStyle.filter,
+		filter:
+			internalState.filteredLayer === element &&
+			computedStyle.filter !== 'opacity(1)'
+				? 'none'
+				: computedStyle.filter,
 		scale,
 	});
 
 	const restoreBoxClip = shadowBox
 		? null
 		: clipBox(context, element, internalState);
+	const filtered =
+		internalState.filteredLayer === element &&
+		computedStyle.filter.includes('blur(');
 	const paintedRoundedFill =
 		!shadowBox &&
 		!hidden &&
@@ -287,13 +303,18 @@ export const drawElement = async ({
 			ctx: context,
 			element,
 			style: computedStyle,
-			rect,
+			filtered,
+			rect:
+				filtered && !hasCssTransform && scale === 1
+					? snapGradientBox(rect)
+					: rect,
 			corners: borderRadius,
 		}));
 	if (!hidden && !paintedRoundedFill && !shadowBox) {
 		// Rounded backdrops already include the shadow on their foreground layer.
 		if (!blurred || radius === 0)
 			drawBorderRadius({
+				element,
 				ctx: context,
 				computedStyle,
 				rect,
@@ -308,6 +329,7 @@ export const drawElement = async ({
 			const layer = layers?.[i] ?? computedStyle;
 			const clip = layers ? layer.backgroundClip : backgroundClip;
 			finishBorderRadius = setBorderRadius({
+				zoom: 1,
 				ctx: context,
 				rect,
 				borderRadius,
@@ -359,6 +381,7 @@ export const drawElement = async ({
 			finishBorderRadius();
 
 			drawBorderRadius({
+				element,
 				ctx: context,
 				computedStyle,
 				rect,
@@ -367,6 +390,7 @@ export const drawElement = async ({
 			});
 
 			finishBorderRadius = setBorderRadius({
+				zoom: 1,
 				ctx: context,
 				rect,
 				borderRadius,
@@ -398,6 +422,7 @@ export const drawElement = async ({
 		// A hidden root suppresses its own box paint, but <use> can resolve
 		// visibility differently in each instance. Let the SVG paint its contents.
 		const finishRadius = setBorderRadius({
+			zoom: 1,
 			ctx: context,
 			rect,
 			borderRadius,
