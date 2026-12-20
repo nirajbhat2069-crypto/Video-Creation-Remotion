@@ -75,6 +75,7 @@ export const makeInternalState = ({
 		>(),
 		visibility: Object.assign(new WeakMap<Element, string>(), {
 			backgrounds: new WeakMap<Element, string>(),
+			paintedSvgBackgrounds: new WeakSet<SVGSVGElement>(),
 			svgInstances: new WeakMap<
 				SVGSVGElement,
 				ReturnType<typeof captureSvgVisibility>
@@ -162,6 +163,7 @@ export type InternalState = ReturnType<typeof makeInternalState>;
 
 export type VisibilitySnapshot = WeakMap<Element, string> & {
 	backgrounds: WeakMap<Element, string>;
+	paintedSvgBackgrounds: WeakSet<SVGSVGElement>;
 	svgInstances: WeakMap<
 		SVGSVGElement,
 		ReturnType<typeof captureSvgVisibility>

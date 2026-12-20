@@ -168,6 +168,7 @@ test('preserves the visibility of an icon revealed by an embedded blob import', 
 		svgInstances: null,
 		visibleInstances: null,
 		useVariables: new WeakMap<Element, Map<string, string>>(),
+		paintedSvgBackgrounds: new WeakSet<SVGSVGElement>(),
 	});
 	for (const node of [svg, ...svg.querySelectorAll('*')])
 		visibility.set(node, getComputedStyle(node).visibility);
