@@ -118,6 +118,7 @@ type Transform = {
 
 type TransformStyle = Pick<
 	CSSStyleDeclaration,
+	| 'backgroundClip'
 	| 'position'
 	| 'display'
 	| 'filter'
@@ -291,6 +292,7 @@ const snapshotTransformStyle = (
 ): TransformStyle => {
 	return {
 		hasTransitions,
+		backgroundClip: computedStyle.backgroundClip,
 		position: computedStyle.position,
 		display: computedStyle.display,
 		filter: computedStyle.filter,
@@ -567,8 +569,13 @@ const resolveProjectedTransform = (
 };
 
 export type TextMeasurement = {
+	scrollRoot: Element | null;
+	preserveBaseline: boolean | null;
 	layerTop: number | null;
+	pivotY: number | null;
+	individualY: number;
 	disableTextSnap: boolean | null;
+	translatedTextLayer: boolean;
 	upscaled: boolean | null;
 	onlyBackgroundClipText: boolean | null;
 };
@@ -601,6 +608,18 @@ const getIndividualTranslation = (
 	return {dx: dx * zoom, dy: dy * zoom};
 };
 
+const textOrigin = (pivotY: number | null): TextMeasurement => ({
+	layerTop: null,
+	pivotY,
+	individualY: 0,
+	upscaled: null,
+	scrollRoot: null,
+	preserveBaseline: null,
+	disableTextSnap: null,
+	translatedTextLayer: false,
+	onlyBackgroundClipText: null,
+});
+
 const composeTransforms = (
 	transforms: Transform[],
 	snapLayers: boolean,
@@ -608,7 +627,10 @@ const composeTransforms = (
 ) => {
 	const matrix = new DOMMatrix();
 	let left = 0;
-	let top = 0;
+	// A child scale snaps relative to the enclosing layer. Its measured
+	// bounds already contain that origin, so only subtract it on the first step.
+	const baseY = text?.pivotY ?? 0;
+	let top = baseY;
 	let textParent: DOMRect | null = null;
 	let pendingX = 0;
 	let pendingY = 0;
@@ -665,7 +687,7 @@ const composeTransforms = (
 			if (text) textParent = bounds;
 			const snap = text ? snapTextOffset : Math.round;
 			left += snap(bounds.left - (parent?.left ?? 0) - pendingX) + pendingX;
-			top += snap(bounds.top - (parent?.top ?? 0) - pendingY) + pendingY;
+			top += snap(bounds.top - (parent?.top ?? baseY) - pendingY) + pendingY;
 			pendingX = 0;
 			pendingY = 0;
 		} else {
@@ -697,7 +719,7 @@ const composeTransforms = (
 			!Number.isInteger(matrix.f + pendingY)
 		) {
 			// Individual translations already appear in the measured glyph rect.
-			text.layerTop = pendingY;
+			text.layerTop = baseY + pendingY;
 		}
 
 		return {matrix, dimensions: sourceRect};
@@ -732,64 +754,67 @@ const hasGeneratedDepth = (element: Element, style: CSSStyleDeclaration) =>
 
 // Scroll displacement is already in the measured bounds. Snapping it as
 // layout would make a continuously scrolled plane jump between CSS pixels.
-export const hasOwnFractionalScroll = (node: Element) => {
-	const {scrollLeft, scrollTop} = node;
-	if (!scrollLeft && !scrollTop) return false;
-
-	// Scroll offsets are reported in unzoomed CSS pixels. Chromium
-	// stores the displacement in layout coordinates as a float.
-	const zoom = node.currentCSSZoom ?? 1;
-	return (
-		!Number.isInteger(Math.fround(scrollLeft * zoom)) ||
-		!Number.isInteger(Math.fround(scrollTop * zoom))
-	);
+type ScrollAxis = 'vertical' | 'horizontal';
+export const getScrollOffset = (node: Element, axis: ScrollAxis) => {
+	const offset = axis === 'vertical' ? node.scrollTop : node.scrollLeft;
+	if (!offset) return 0;
+	// Chromium stores the displacement in zoomed layout coordinates as a float.
+	return Math.fround(offset * (node.currentCSSZoom ?? 1));
 };
 
+export const hasOwnFractionalScroll = (node: Element, axis: ScrollAxis) =>
+	!Number.isInteger(getScrollOffset(node, axis));
+
 // A sticky box only cancels scrolling at its nearest scrollport, and
-// only after reaching a vertical inset. Keep normal flow before that.
-const pinnedVertically = (
+// only on the axis that reached an inset. Keep normal flow before that.
+const pinnedOnAxis = (
 	node: HTMLElement,
 	scroller: Element,
 	style: CSSStyleDeclaration,
+	axis: ScrollAxis,
 ) => {
-	if (style.top === 'auto' && style.bottom === 'auto') return false;
+	const vertical = axis === 'vertical';
+	const startEdge = vertical ? 'top' : 'left';
+	const endEdge = vertical ? 'bottom' : 'right';
+	if (style[startEdge] === 'auto' && style[endEdge] === 'auto') return false;
 	for (
 		let parent = node.parentElement;
 		parent && parent !== scroller;
 		parent = parent.parentElement
 	) {
-		const {overflowY, display} = getComputedStyle(parent);
-		if (
-			display !== 'contents' &&
-			overflowY !== 'visible' &&
-			overflowY !== 'clip'
-		)
+		const {overflowY, overflowX, display} = getComputedStyle(parent);
+		const overflow = vertical ? overflowY : overflowX;
+		if (display !== 'contents' && overflow !== 'visible' && overflow !== 'clip')
 			return false;
 	}
 
 	const zoom = scroller.currentCSSZoom ?? 1;
 	const start =
-		scroller.getBoundingClientRect().top + scroller.clientTop * zoom;
-	const height = scroller.clientHeight * zoom;
+		scroller.getBoundingClientRect()[startEdge] +
+		(vertical ? scroller.clientTop : scroller.clientLeft) * zoom;
+	const size = (vertical ? scroller.clientHeight : scroller.clientWidth) * zoom;
 	const bounds = node.getBoundingClientRect();
 	const atInset = (value: string, distance: number) => {
 		if (value === 'auto') return false;
 		const factor = node.currentCSSZoom ?? 1;
 		const inset =
-			resolveLengthPercentage({value, percentageBasis: height / factor}) *
-			factor;
+			resolveLengthPercentage({value, percentageBasis: size / factor}) * factor;
 		return Math.abs(inset - distance) < 1 / 64;
 	};
 
 	return (
-		atInset(style.top, bounds.top - start) ||
-		atInset(style.bottom, start + height - bounds.bottom)
+		atInset(style[startEdge], bounds[startEdge] - start) ||
+		atInset(style[endEdge], start + size - bounds[endEdge])
 	);
 };
 
 // Only inspect positioning when an ancestor actually scrolls. A fixed or
 // absolute descendant can escape intermediate scroll containers.
-export const scrollMovesElement = (element: Element, scroller: Element) => {
+export const scrollMovesElement = (
+	element: Element,
+	scroller: Element,
+	axis: ScrollAxis,
+) => {
 	for (
 		let node: Element | null = element;
 		node && node !== scroller;
@@ -798,11 +823,7 @@ export const scrollMovesElement = (element: Element, scroller: Element) => {
 		if (!(node instanceof HTMLElement)) continue;
 		const style = getComputedStyle(node);
 		const {position} = style;
-		if (
-			position === 'sticky' &&
-			scroller.scrollTop &&
-			pinnedVertically(node, scroller, style)
-		)
+		if (position === 'sticky' && pinnedOnAxis(node, scroller, style, axis))
 			return false;
 		if (position !== 'fixed' && position !== 'absolute') continue;
 		const {offsetParent} = node;
@@ -812,9 +833,19 @@ export const scrollMovesElement = (element: Element, scroller: Element) => {
 	return true;
 };
 
-const hasFractionalScroll = (element: Element, root: Element) => {
+export const hasFractionalScroll = (
+	element: Element,
+	root: Element,
+	axes: 'vertical' | 'both',
+) => {
 	for (let node = element.parentElement; node; node = node.parentElement) {
-		if (hasOwnFractionalScroll(node) && scrollMovesElement(element, node))
+		if (
+			(hasOwnFractionalScroll(node, 'vertical') &&
+				scrollMovesElement(element, node, 'vertical')) ||
+			(axes === 'both' &&
+				hasOwnFractionalScroll(node, 'horizontal') &&
+				scrollMovesElement(element, node, 'horizontal'))
+		)
 			return true;
 		if (node === root) break;
 	}
@@ -922,6 +953,7 @@ export const calculateTransforms = ({
 	let filterRoot: Element | null = null;
 	let hasMotionPath = false;
 	let hasFilter = false;
+	let clipsText = false;
 	let elementComputedStyle: CSSStyleDeclaration | null = null;
 	let maskImageInfo: MaskImageInfo | null = null;
 	let svgClip: ReturnType<typeof getSvgClipForPrecompositing> = null;
@@ -933,6 +965,7 @@ export const calculateTransforms = ({
 		// Each node walks its ancestors, so reuse their immutable transform fields
 		// for the remainder of this composition.
 		const cachedTransformStyle = transformStyleCache.get(parent);
+		if (cachedTransformStyle?.backgroundClip.includes('text')) clipsText = true;
 		// Cached ancestors may skip the rest of the transform walk, but a
 		// filter still establishes local coordinates for descendant text.
 		if (cachedTransformStyle && cachedTransformStyle.filter !== 'none')
@@ -982,6 +1015,7 @@ export const calculateTransforms = ({
 
 		if (computedStyle !== null) {
 			if (transformStyle.filter !== 'none') hasFilter = true;
+			if (transformStyle.backgroundClip.includes('text')) clipsText = true;
 			transformStyleCache.set(parent, transformStyle);
 		}
 
@@ -1374,41 +1408,73 @@ export const calculateTransforms = ({
 	// fractional, and snap only the layout origins of rotated or scaled layers.
 	// Upscaling and pure translations preserve the CSS baseline inside
 	// a filter. Transformed groups may have their own local origin.
-	const canSnapText = (upscaled: boolean | null) =>
+	// Layer restrictions apply to every descendant. Scroll displacement
+	// depends on each glyph's containing block and sticky position.
+	const translatedLayer = (inherited: boolean) =>
+		(hasCssTransform || inherited) &&
+		transforms.every((t) => getTranslation(t.matrices) !== null);
+	const canSnapLayer = (upscaled: boolean | null, inherited: boolean) =>
 		!textMeasurement?.disableTextSnap &&
 		(!hasFilter ||
 			((upscaled ?? textMeasurement?.upscaled) === true && !hasCssTransform) ||
-			(hasCssTransform &&
-				transforms.every((t) => getTranslation(t.matrices) !== null))) &&
+			translatedLayer(inherited)) &&
 		(!hasMotionPath || translatedTextPath) &&
 		/Chrome\/|Chromium\//.test(
 			element.ownerDocument.defaultView?.navigator.userAgent ?? '',
 		) &&
-		transforms.every((t) => t.matrices.every((m) => m.is2D)) &&
-		!hasFractionalScroll(element, rootElement);
+		transforms.every((t) => t.matrices.every((m) => m.is2D));
+	const canSnapText = () =>
+		canSnapLayer(null, textMeasurement?.translatedTextLayer ?? false) &&
+		!hasFractionalScroll(
+			element,
+			textMeasurement?.scrollRoot ?? rootElement,
+			// Pure translations leave the horizontal glyph origin fractional.
+			// Scrolling on X must not suppress the pre-translation Y baseline.
+			hasCssTransform &&
+				!transforms.every((t) => getTranslation(t.matrices) !== null)
+				? 'both'
+				: 'vertical',
+		);
 	// A translation-only root preserves the CSS baseline even when opacity
 	// moves plain text or a clipped foreground into its own layer.
 	if (
 		textMeasurement?.upscaled &&
 		(!hasCssTransform ||
 			transforms.every((t) => getTranslation(t.matrices) !== null)) &&
-		canSnapText(null)
+		canSnapText()
 	) {
 		textMeasurement.layerTop = 0;
 	}
 
-	const textLayers =
+	const layerCandidate =
 		textMeasurement &&
 		transforms.length > 1 &&
-		transforms[0].matrices.every((m) => m.isIdentity) &&
-		canSnapText(null)
-			? textMeasurement
-			: null;
+		transforms[0].matrices.every((m) => m.isIdentity);
+	const textLayers = layerCandidate && canSnapText() ? textMeasurement : null;
 	const {matrix: totalMatrix} = composeTransforms(
 		transforms,
 		Boolean(textLayers),
 		textLayers,
 	);
+
+	// Horizontal scrolling keeps X fractional. Axis-aligned scales still
+	// need the snapped Y pivot and local baseline, even if their product is 1.
+	const snappedYOnly = Boolean(
+		layerCandidate &&
+		!textLayers &&
+		hasCssTransform &&
+		canSnapLayer(null, textMeasurement.translatedTextLayer) &&
+		transforms.every((t) => t.matrices.every((m) => m.b === 0 && m.c === 0)) &&
+		!hasFractionalScroll(
+			element,
+			textMeasurement.scrollRoot ?? rootElement,
+			'vertical',
+		),
+	);
+	if (snappedYOnly) {
+		const vertical = composeTransforms(transforms, true, textMeasurement);
+		totalMatrix.f = vertical.matrix.f;
+	}
 
 	if (!elementComputedStyle) {
 		throw new Error('Element computed style not found');
@@ -1484,6 +1550,10 @@ export const calculateTransforms = ({
 
 	return {
 		dimensions,
+		hasTextEffect: hasFilter || clipsText,
+		translatedLayer,
+		canSnapLayer,
+		snappedYOnly,
 		canSnapText,
 		getVerticalTextTranslation: () => {
 			const [layer] = transforms;
@@ -1505,31 +1575,36 @@ export const calculateTransforms = ({
 				layer.element.currentCSSZoom ?? 1,
 			);
 		},
+		getScaledTextOrigin: (pivotY: number | null) => {
+			if (
+				!hasCssTransform ||
+				!canSnapLayer(null, false) ||
+				!transforms.some((t) => t.matrices.some((m) => m.d !== 1)) ||
+				!transforms.every((t) =>
+					t.matrices.every((m) => m.b === 0 && m.c === 0),
+				) ||
+				hasFractionalScroll(element, rootElement, 'vertical')
+			)
+				return null;
+			const measurement = textOrigin(pivotY);
+			const {matrix} = composeTransforms(transforms, true, measurement);
+			return {top: measurement.layerTop ?? 0, offset: matrix.f - totalMatrix.f};
+		},
 		getTextAncestorY: () => {
 			if (!transforms.some((t) => t.element !== element && t.translate))
 				return 0;
 			const ancestors = transforms.filter((t) => t.element !== element);
 			if (!ancestors.every((t) => getTranslation(t.matrices) !== null))
 				return 0;
-			const measurement: TextMeasurement = {
-				layerTop: 0,
-				upscaled: null,
-				disableTextSnap: null,
-				onlyBackgroundClipText: null,
-			};
+			const measurement = textOrigin(null);
 			composeTransforms(ancestors, true, measurement);
 			return measurement.layerTop ?? 0;
 		},
 		// Wrapped text is painted as block content without a measurement span.
 		// Resolve its layer origin only when the SVG text path is actually used.
 		getTextMatrix: () =>
-			hasCssTransform && canSnapText(null)
-				? composeTransforms(transforms, true, {
-						layerTop: null,
-						upscaled: null,
-						disableTextSnap: null,
-						onlyBackgroundClipText: null,
-					}).matrix
+			hasCssTransform && canSnapText()
+				? composeTransforms(transforms, true, textOrigin(null)).matrix
 				: null,
 		getProjectedFillGeometry: () =>
 			// Preserve fractional motion on the card and its ancestors.
@@ -1544,7 +1619,7 @@ export const calculateTransforms = ({
 					!Number.isInteger(height)
 				);
 			}) &&
-			!hasFractionalScroll(element, rootElement)
+			!hasFractionalScroll(element, rootElement, 'both')
 				? composeTransforms(transforms, true, null)
 				: {matrix: totalMatrix, dimensions},
 		totalMatrix,

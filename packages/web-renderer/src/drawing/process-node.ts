@@ -4,7 +4,6 @@ import type {InternalState} from '../internal-state';
 import {createLayer} from '../take-screenshot';
 import {
 	calculateTransforms,
-	hasOwnFractionalScroll,
 	type TextMeasurement,
 	type TransformStyleCache,
 } from './calculate-transforms';
@@ -278,13 +277,40 @@ export const processNode = async ({
 		isolated: isolatedElements.has(element),
 	});
 
+	const hasTextEffect = internalState.hasTextEffect || transforms.hasTextEffect;
+	// Foreground opacity layers can start below the filter or text clip
+	// that set the mask baseline. Keep the same layer exclusions in both walks.
+	// drawText restores scroll displacement after rounding the local baseline.
 	if (
 		textMeasurement &&
-		internalState.textAncestorY &&
-		transforms.canSnapText(null)
+		(hasTextEffect || textMeasurement.onlyBackgroundClipText) &&
+		!transforms.canSnapLayer(null, internalState.translatedTextLayer)
 	) {
+		textMeasurement.preserveBaseline = true;
+	}
+
+	if (
+		textMeasurement &&
+		(internalState.textAncestorY || internalState.textPivotY !== null) &&
+		(transforms.snappedYOnly || transforms.canSnapText())
+	) {
+		transforms.totalMatrix.f += internalState.textPivotOffset;
 		textMeasurement.layerTop =
-			(textMeasurement.layerTop ?? 0) + internalState.textAncestorY;
+			(textMeasurement.layerTop ?? internalState.textPivotY ?? 0) +
+			internalState.textAncestorY;
+	} else if (textMeasurement?.layerTop === null && scale === 1) {
+		// Individual translations are measured in glyph bounds, outside the canvas matrix.
+		// X scrolling can disable both axes of transform snapping even when
+		// inverse scales cancel to a pure vertical translation.
+		textMeasurement.individualY =
+			internalState.textAncestorY + transforms.getOuterTranslation().y;
+		if (
+			transforms.hasCssTransform &&
+			(textMeasurement.individualY !== 0 ||
+				!Number.isInteger(transforms.totalMatrix.f)) &&
+			!transforms.canSnapText()
+		)
+			textMeasurement.disableTextSnap = true;
 	}
 
 	const {opacity, computedStyle, totalMatrix, dimensions, precompositing} =
@@ -398,13 +424,13 @@ export const processNode = async ({
 		!precompositing.needsSvgClip &&
 		!precompositing.needsFilterPrecompositing &&
 		!precompositing.needsBlendMode;
-	const plainOpacity =
-		unfilteredOpacity &&
+	const unitTransform =
 		totalMatrix.a === 1 &&
 		totalMatrix.d === 1 &&
 		totalMatrix.b === 0 &&
 		totalMatrix.c === 0 &&
 		totalMatrix.is2D;
+	const plainOpacity = unfilteredOpacity && unitTransform;
 	const singleFill =
 		plainOpacity && isSingleBackgroundFill(element, computedStyle);
 	// Chromium rounds a solid CSS fill like a direct canvas paint. Firefox
@@ -786,12 +812,38 @@ export const processNode = async ({
 			pixelHeight: layerPixelHeight,
 		} = layer;
 
-		const inheritedY = transforms.getTextAncestorY();
+		// An opacity or mask surface uses the unsnapped box transform. Retain the
+		// text pivot separately so it still rounds as it did outside the group.
+		const scaledPivot =
+			internalState.textPivotY !== null &&
+			layerScale !== scale &&
+			totalMatrix.is2D &&
+			layerScale === scale * totalMatrix.d &&
+			totalMatrix.b === 0 &&
+			totalMatrix.c === 0;
+		const pivot =
+			(unitTransform || scaledPivot) &&
+			(unfilteredOpacity || precompositing.needsMaskImage) &&
+			scale === 1 &&
+			!internalState.disableTextSnap
+				? transforms.getScaledTextOrigin(internalState.textPivotY)
+				: null;
+		// The next surface applies layerScale when painting glyphs. Express
+		// the parent's correction in local CSS pixels to avoid scaling it twice.
+		const pivotOffset =
+			(internalState.textPivotOffset + (pivot?.offset ?? 0)) *
+			(scaledPivot ? scale / layerScale : 1);
+		const inheritedY = pivot ? 0 : transforms.getTextAncestorY();
 		const outer = transforms.getOuterTranslation();
 		// The layer walk stops at this element, so preserve exclusions from
 		// scrollers and transforms outside it just as for a text mask.
+		// A nested foreground layer no longer sees the outer text mask's translation.
+		const translatedTextLayer = transforms.translatedLayer(
+			internalState.translatedTextLayer,
+		);
 		const disableTextSnap =
-			internalState.disableTextSnap || !transforms.canSnapText(scale > 1);
+			internalState.disableTextSnap ||
+			!transforms.canSnapLayer(scale > 1, internalState.translatedTextLayer);
 		// The inner root-only walk no longer sees the host transform.
 		const generatedHostMatrix =
 			preserve3d && hasGeneratedBoxes(element) ? totalMatrix : null;
@@ -833,11 +885,17 @@ export const processNode = async ({
 				!internalState.layoutTranslation.scrollRoot ||
 				outer.x ||
 				outer.y ||
+				scaledPivot ||
+				pivot ||
 				inheritedY ||
+				translatedTextLayer !== internalState.translatedTextLayer ||
+				hasTextEffect !== internalState.hasTextEffect ||
 				(disableTextSnap && !internalState.disableTextSnap)
 					? {
 							...internalState,
 							filterRoot,
+							hasTextEffect,
+							translatedTextLayer,
 							disableTextSnap,
 							generatedHostMatrix,
 							generatedOpacity,
@@ -848,6 +906,8 @@ export const processNode = async ({
 								y: internalState.layoutTranslation.y + outer.y,
 							},
 							textAncestorY: internalState.textAncestorY + inheritedY,
+							textPivotY: pivot?.top ?? internalState.textPivotY,
+							textPivotOffset: pivotOffset,
 						}
 					: internalState,
 			scale: layerScale,
@@ -1227,14 +1287,26 @@ export const processNode = async ({
 		logLevel,
 		element,
 		// A background text mask starts a nested transform walk at this
-		// element. Its own scroll moves the glyphs as well as ancestor scroll.
+		// element. Keep the outer scroll root so each glyph can exclude
+		// scroll containers it escapes through sticky or fixed positioning.
 		internalState: computedStyle.backgroundClip.includes('text')
 			? {
 					...internalState,
+					layoutTranslation: {
+						...internalState.layoutTranslation,
+						scrollRoot:
+							internalState.layoutTranslation.scrollRoot ?? rootElement,
+					},
+					hasTextEffect: true,
+					translatedTextLayer: transforms.translatedLayer(
+						internalState.translatedTextLayer,
+					),
 					disableTextSnap:
 						internalState.disableTextSnap ||
-						hasOwnFractionalScroll(element) ||
-						!transforms.canSnapText(scale > 1),
+						!transforms.canSnapLayer(
+							scale > 1,
+							internalState.translatedTextLayer,
+						),
 					textAncestorY:
 						internalState.textAncestorY + transforms.getTextAncestorY(),
 				}

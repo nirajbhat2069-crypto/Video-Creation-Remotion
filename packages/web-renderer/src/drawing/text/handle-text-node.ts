@@ -48,10 +48,17 @@ export const handleTextNode = async ({
 	span.appendChild(node);
 
 	try {
+		const scrollRoot =
+			internalState.layoutTranslation.scrollRoot ?? rootElement;
 		const textMeasurement = {
+			scrollRoot,
+			preserveBaseline: null,
 			layerTop: null,
+			pivotY: internalState.textPivotY,
+			individualY: 0,
 			upscaled: scale > 1,
 			disableTextSnap: internalState.disableTextSnap,
+			translatedTextLayer: internalState.translatedTextLayer,
 			onlyBackgroundClipText,
 		};
 		return await processNode({
@@ -60,6 +67,7 @@ export const handleTextNode = async ({
 			context,
 			element: span,
 			draw: drawText({
+				rootElement: scrollRoot,
 				textMeasurement,
 				span,
 				logLevel,

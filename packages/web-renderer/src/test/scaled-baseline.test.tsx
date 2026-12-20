@@ -1,4 +1,4 @@
-import {expect, test} from 'vitest';
+import {expect, test, vi} from 'vitest';
 import '../symbol-dispose';
 import {renderStillOnWeb} from '../render-still-on-web';
 import {expectNativePixels} from './expect-native-pixels';
@@ -148,6 +148,536 @@ test.for(['fixed', 'sticky'] as const)(
 		const moved = await render(1, true);
 		expect(
 			(await countNativePixels(local, moved)).mismatchedPixels,
+		).toBeGreaterThan(0);
+	},
+);
+
+test.for([
+	'foreground',
+	'scroll translate',
+	'scroll cancel',
+	'scroll individual',
+	'mask',
+	'opacity group',
+	'filtered mask',
+	'filtered opacity mask',
+	'3D mask',
+	'horizontal foreground',
+	'horizontal mask',
+	'horizontal translated mask',
+	'horizontal inverse',
+	'horizontal inverse individual',
+	'horizontal inverse pivot',
+	'horizontal translated child filter mask',
+])('keeps the expected baseline for %s at scale one', async (mode, t) => {
+	if (t.task.file.projectName !== 'chromium') return t.skip();
+	const xPositions: number[] = [];
+	const positionsByLetter: Record<string, number[]> = {A: [], B: []};
+	const {prototype} = OffscreenCanvasRenderingContext2D;
+	const fill = prototype.fillText;
+	const paint = vi
+		.spyOn(prototype, 'fillText')
+		.mockImplementation(
+			function (this: OffscreenCanvasRenderingContext2D, text, x, y) {
+				if (text === 'A')
+					xPositions.push(this.getTransform().transformPoint({x, y}).x);
+				if (text === 'A' || text === 'B')
+					positionsByLetter[text].push(
+						this.getTransform().transformPoint({x, y}).y,
+					);
+				fill.call(this, text, x, y);
+			},
+		);
+	t.onTestFinished(() => {
+		paint.mockRestore();
+	});
+	const filtered = mode.startsWith('filtered');
+	const cancel = mode === 'scroll cancel';
+	const horizontal = mode.startsWith('horizontal');
+	const inverse = mode.startsWith('horizontal inverse');
+	const individual = mode === 'horizontal inverse individual';
+	const pivot = mode === 'horizontal inverse pivot';
+	const childFilter = mode === 'horizontal translated child filter mask';
+	const scrolling =
+		mode.startsWith('scroll') ||
+		mode === 'foreground' ||
+		mode === 'mask' ||
+		mode === 'opacity group';
+	for (const offset of horizontal || scrolling ? [0, 0.5, 1] : [0.5]) {
+		await renderStillOnWeb({
+			composition: {
+				...composition,
+				width: 400,
+				height: 300,
+				component: () => (
+					<div
+						ref={(node) => {
+							// Model a HiDPI scroll offset even when scrollTop rounds to integers.
+							if (node && !filtered && mode !== '3D mask')
+								Object.defineProperty(
+									node,
+									horizontal ? 'scrollLeft' : 'scrollTop',
+									{
+										value: offset,
+										configurable: true,
+									},
+								);
+						}}
+						style={{
+							position: 'absolute',
+							inset: 0,
+							overflow: 'hidden',
+							font: '200px/300px Arial',
+							transformOrigin: '0 0',
+							transform: inverse
+								? 'scale(2)'
+								: mode === '3D mask'
+									? 'translateZ(1px)'
+									: 'none',
+						}}
+					>
+						<div
+							ref={(node) => {
+								if (node && cancel)
+									Object.defineProperty(node, 'scrollTop', {
+										value: -offset,
+										configurable: true,
+									});
+							}}
+							style={{
+								overflow: cancel ? 'auto' : undefined,
+								transformOrigin: '0 0',
+								transform:
+									mode === 'scroll translate' || cancel
+										? 'translateY(0.25px)'
+										: inverse
+											? individual || pivot
+												? 'scale(0.5)'
+												: 'scale(0.5) translateY(0.25px)'
+											: mode.startsWith('horizontal translated')
+												? 'translateX(0.25px)'
+												: 'none',
+								filter: filtered ? 'brightness(1)' : 'none',
+								WebkitTextStroke:
+									childFilter || filtered || mode === '3D mask'
+										? '1px black'
+										: undefined,
+								backgroundImage: mode.includes('mask')
+									? 'linear-gradient(red,red)'
+									: 'none',
+								backgroundClip: mode.includes('mask') ? 'text' : 'border-box',
+								// Mirror the scroll displacement in the measured glyph bounds.
+								position: 'relative',
+								left: pivot ? -offset : 0,
+								top: pivot
+									? 0.25
+									: scrolling && !cancel && mode !== 'mask'
+										? -offset
+										: 0,
+								translate:
+									mode === 'scroll individual' || individual
+										? '0 0.25px'
+										: undefined,
+								opacity: mode === 'opacity group' ? 0.5 : 1,
+								color: mode.includes('mask') ? 'transparent' : 'red',
+							}}
+						>
+							<div
+								// Keep the mask canvas stationary so both passes use the same origin.
+								style={{
+									position: 'relative',
+									top: mode === 'mask' ? -offset : 0,
+									filter: childFilter ? 'brightness(1)' : undefined,
+									opacity:
+										childFilter || mode === 'filtered opacity mask' ? 0.5 : 1,
+								}}
+							>
+								<span>A</span>
+								<span style={{position: 'relative', top: -0.5}}>B</span>
+							</div>
+						</div>
+					</div>
+				),
+			},
+			frame: 0,
+			scale: 1,
+			licenseKey: 'free-license',
+			inputProps: {},
+			allowHtmlInCanvas: false,
+		});
+	}
+
+	// Check both the mask and the transparent foreground pass.
+	const {A: first, B: second} = positionsByLetter;
+	const passes = mode.includes('mask') ? 2 : 1;
+	if (scrolling) {
+		for (const positions of [first, second]) {
+			const [start] = positions;
+			expect(start % 1).toBe(mode.startsWith('scroll') ? 0.25 : 0);
+			expect(positions).toEqual(
+				(cancel
+					? [start, start, start]
+					: [start, start - 0.5, start - 1]
+				).flatMap((y) => (passes === 2 ? [y, y] : [y])),
+			);
+		}
+
+		return;
+	}
+
+	if (horizontal) {
+		expect(second).toHaveLength(3 * passes);
+		// Stroke padding moves the foreground layer origin by whole pixels.
+		// Compare the half-pixel offset between A and B in each local surface.
+		if (childFilter) {
+			expect(second).toEqual(first);
+			expect(second).toEqual(Array.from({length: 6}, (_, i) => second[i % 2]));
+		} else {
+			expect(new Set(second).size).toBe(1);
+			if (pivot) {
+				expect(new Set(first).size).toBe(1);
+				// The outer scale doubles the horizontal displacement.
+				expect(xPositions.map((x) => x - xPositions[0])).toEqual([0, -1, -2]);
+			}
+		}
+
+		return;
+	}
+
+	expect(first).toHaveLength(passes);
+	expect(second).toEqual(first.map((y) => y - 0.5));
+});
+
+test.for([
+	'scale',
+	'nested scale',
+	'masked scale',
+	'translate Y',
+	'3D translation',
+	'3D individual',
+	'sticky scale',
+	'opacity',
+])('preserves fractional text movement under %s', async (mode, t) => {
+	if (t.task.file.projectName !== 'chromium') return t.skip();
+	const positions: number[] = [];
+	const movesY = mode === 'opacity' || mode.startsWith('3D');
+	const {prototype} = OffscreenCanvasRenderingContext2D;
+	const fill = prototype.fillText;
+	const paint = vi
+		.spyOn(prototype, 'fillText')
+		.mockImplementation(
+			function (this: OffscreenCanvasRenderingContext2D, text, x, y) {
+				if (text === 'A') {
+					const point = this.getTransform().transformPoint({x, y});
+					positions.push(mode.includes('scale') ? point.x : point.y);
+				}
+
+				fill.call(this, text, x, y);
+			},
+		);
+	t.onTestFinished(() => {
+		paint.mockRestore();
+	});
+	for (const offset of [0, 0.5, 1]) {
+		await renderStillOnWeb({
+			composition: {
+				...composition,
+				width: 400,
+				height: 300,
+				component: () => (
+					<div
+						ref={(node) => {
+							if (node && mode === 'sticky scale')
+								Object.defineProperty(node, 'scrollTop', {
+									value: 1,
+									configurable: true,
+								});
+							if (node && !movesY)
+								Object.defineProperty(node, 'scrollLeft', {
+									value: offset,
+									configurable: true,
+								});
+						}}
+						style={{position: 'absolute', inset: 0, overflow: 'hidden'}}
+					>
+						<div
+							style={{
+								position: 'absolute',
+								inset: 0,
+								backgroundClip: mode === 'masked scale' ? 'text' : 'border-box',
+								backgroundImage:
+									mode === 'masked scale' ? 'linear-gradient(red,red)' : 'none',
+								transform: mode.startsWith('3D') ? 'translateZ(1px)' : 'none',
+								opacity:
+									mode === 'nested scale' || mode === 'sticky scale' ? 0.5 : 1,
+							}}
+						>
+							<div
+								style={
+									mode === 'sticky scale'
+										? {position: 'sticky', top: 0, height: 220}
+										: undefined
+								}
+							>
+								<div
+									style={{
+										position: 'absolute',
+										translate:
+											mode === '3D individual'
+												? '0 ' + offset / 2 + 'px'
+												: undefined,
+										left: !movesY ? 100 - offset : 100,
+										top: 0,
+										width: 180,
+										height: 200,
+										font: '100px/200px Arial',
+										transformOrigin: '0 0',
+										transform: !movesY
+											? mode === 'translate Y'
+												? 'translateY(0.25px)'
+												: 'scale(2)'
+											: mode === '3D individual'
+												? 'none'
+												: `translateY(${offset / 2}px)`,
+										opacity: mode === 'opacity' ? 0.5 : 1,
+									}}
+								>
+									A
+								</div>
+							</div>
+						</div>
+					</div>
+				),
+			},
+			frame: 0,
+			scale: 1,
+			licenseKey: 'free-license',
+			inputProps: {},
+			allowHtmlInCanvas: false,
+		});
+	}
+
+	const [start] = positions;
+	if (mode === 'translate Y') {
+		expect(positions).toEqual([start, start, start]);
+		expect(start % 1).toBe(0.25);
+		return;
+	}
+
+	expect(positions).toEqual(
+		!movesY
+			? [start, start - 0.5, start - 1].flatMap((x) =>
+					mode === 'masked scale' ? [x, x] : [x],
+				)
+			: [start, start + 0.25, start + 0.5],
+	);
+});
+
+test.for(['sticky', 'fixed', 'nested fixed'] as const)(
+	'keeps %s glyphs aligned with their scroller mask',
+	async (position, t) => {
+		if (t.task.file.projectName !== 'chromium') return t.skip();
+		const paint = vi.spyOn(
+			OffscreenCanvasRenderingContext2D.prototype,
+			'fillText',
+		);
+		t.onTestFinished(() => {
+			paint.mockRestore();
+		});
+		for (const value of [0, 0.5]) {
+			await renderStillOnWeb({
+				composition: {
+					...composition,
+					width: 400,
+					height: 300,
+					component: () => (
+						<div
+							ref={(node) => {
+								if (node)
+									Object.defineProperty(node, 'scrollTop', {
+										value,
+										configurable: true,
+									});
+							}}
+							style={{
+								position: 'absolute',
+								inset: 0,
+								overflow: 'auto',
+								backgroundImage:
+									position === 'nested fixed'
+										? undefined
+										: 'linear-gradient(red,blue)',
+								backgroundClip:
+									position === 'nested fixed' ? undefined : 'text',
+								font: '200px/300px Arial',
+							}}
+						>
+							<div
+								style={
+									position === 'nested fixed'
+										? {
+												height: 300,
+												backgroundImage: 'linear-gradient(red,blue)',
+												backgroundClip: 'text',
+											}
+										: undefined
+								}
+							>
+								<div
+									style={{
+										position: position === 'nested fixed' ? 'fixed' : position,
+										top: 0,
+									}}
+								>
+									<span style={{position: 'relative', top: -0.5}}>B</span>
+								</div>
+							</div>
+							<div style={{height: 400}} />
+						</div>
+					),
+				},
+				frame: 0,
+				scale: 1,
+				inputProps: {},
+				licenseKey: 'free-license',
+				allowHtmlInCanvas: false,
+			});
+		}
+
+		const ys = paint.mock.calls
+			.filter(([text]) => text === 'B')
+			.map(([, , y]) => y);
+		expect(ys).toHaveLength(4);
+		expect(new Set(ys).size).toBe(1);
+	},
+);
+
+test.for([
+	'opacity',
+	'mask',
+	'scaled child',
+	'scaled opacity child',
+	'reduced opacity child',
+	'fractional opacity child',
+	'horizontal scroll',
+	'nested opacity',
+] as const)(
+	'keeps scaled baselines in place across a %s layer',
+	async (mode, t) => {
+		if (t.task.file.projectName !== 'chromium') return t.skip();
+		const childScale =
+			mode === 'reduced opacity child'
+				? 0.5
+				: mode === 'fractional opacity child'
+					? 1.5
+					: mode === 'scaled opacity child'
+						? 2
+						: null;
+		const render = async (top: number, scrollLeft = 0) =>
+			(
+				await renderStillOnWeb({
+					composition: {
+						...composition,
+						width: 800,
+						height: 600,
+						component: () => (
+							<div
+								ref={(node) => {
+									if (node && mode === 'horizontal scroll')
+										Object.defineProperty(node, 'scrollLeft', {
+											value: scrollLeft,
+											configurable: true,
+										});
+								}}
+								style={{
+									position: 'absolute',
+									overflow: mode === 'horizontal scroll' ? 'hidden' : undefined,
+									inset: 0,
+									font: '200px/300px Arial',
+									transform: 'scale(2)',
+									transformOrigin: '0 0',
+								}}
+							>
+								<div
+									style={{
+										position: 'relative',
+										top,
+										opacity: mode === 'mask' ? 1 : 0.5,
+										maskImage:
+											mode === 'mask'
+												? 'linear-gradient(black, black)'
+												: undefined,
+										transform: 'scale(0.5)',
+										transformOrigin: '0 0',
+									}}
+								>
+									<div
+										style={{
+											opacity: childScale === null ? 1 : 0.5,
+											transformOrigin: '0 0',
+											transform:
+												childScale !== null
+													? 'scale(' + childScale + ')'
+													: mode === 'scaled child' ||
+														  mode === 'horizontal scroll' ||
+														  mode === 'nested opacity'
+														? 'scale(2)'
+														: undefined,
+										}}
+									>
+										{mode === 'nested opacity' ? (
+											<div
+												style={{
+													transform: 'scale(0.5)',
+													transformOrigin: '0 0',
+													opacity: 0.5,
+													position: 'relative',
+													top,
+												}}
+											>
+												A
+											</div>
+										) : (
+											<>
+												<span>A</span>
+												<span style={{position: 'relative', top: -0.5}}>B</span>
+											</>
+										)}
+									</div>
+								</div>
+							</div>
+						),
+					},
+					frame: 0,
+					scale: 1,
+					licenseKey: 'free-license',
+					inputProps: {},
+					allowHtmlInCanvas: false,
+				})
+			).blob({format: 'png'});
+		if (mode === 'horizontal scroll') {
+			const stationary = await render(0.25);
+			for (const offset of [0.5, 1]) {
+				expect(
+					(await compareNativePixels(stationary, await render(0.25, offset)))
+						.mismatchedPixels,
+				).toBe(0);
+			}
+
+			return;
+		}
+
+		const ref = await render(0);
+		for (const top of mode === 'nested opacity'
+			? [0.125]
+			: [0.25, 0.375, -0.375]) {
+			const actual = await render(top);
+			expect((await compareNativePixels(ref, actual)).mismatchedPixels).toBe(0);
+		}
+
+		// Crossing the next layout pixel must still move the text.
+		expect(
+			(await countNativePixels(ref, await render(0.5))).mismatchedPixels,
 		).toBeGreaterThan(0);
 	},
 );
